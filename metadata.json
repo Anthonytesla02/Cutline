@@ -1,0 +1,6 @@
+{
+  "name": "Cutline",
+  "description": "Free-first movie summary and clip compilation studio for faceless YouTube recap channels. Analyze videos, order key story beats, record your voice-over with a synced teleprompter, and stitch downloadable MP4 recaps with FFmpeg.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
