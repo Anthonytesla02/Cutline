@@ -6,6 +6,7 @@ import type {
   TargetLengthOption,
   UploadProgressState,
 } from '../types.ts';
+import { RECAP_STYLE_OPTIONS, TARGET_LENGTH_OPTIONS } from '../utils/autopilot.ts';
 import { formatBytes, formatEta, formatTimecode } from '../utils/timeline.ts';
 
 interface ImportViewProps {
@@ -28,22 +29,14 @@ interface ImportViewProps {
   onLoadDemo: (options: { recapStyle: RecapStyle; targetLength: TargetLengthOption }) => void;
   onOpenProject: (project: ProjectMeta) => void;
   onDeleteProject: (projectId: string) => void;
+  onOpenAutopilot?: (draft: {
+    file?: File | null;
+    movieTitle?: string;
+    recapStyle: RecapStyle;
+    targetLength: TargetLengthOption;
+    transcriptText: string;
+  }) => void;
 }
-
-const STYLE_OPTIONS: Array<{ value: RecapStyle; label: string }> = [
-  { value: 'ronaix_suspense', label: 'Suspense Recap (Ronaix style)' },
-  { value: 'orakutv_fast', label: 'Fast-Paced Summary (OrakuTV style)' },
-  { value: 'chronological', label: 'Chronological Plot Breakdown' },
-  { value: 'ending_explained', label: 'Ending Explained' },
-];
-
-const LENGTH_OPTIONS: Array<{ value: TargetLengthOption; label: string }> = [
-  { value: 'short_60', label: 'Under 60s (Short)' },
-  { value: 'min_3', label: '3 minutes' },
-  { value: 'min_5', label: '5 minutes' },
-  { value: 'min_8', label: '8 minutes' },
-  { value: 'pct_30', label: '30% of runtime' },
-];
 
 export function ImportView({
   savedProjects,
@@ -57,6 +50,7 @@ export function ImportView({
   onLoadDemo,
   onOpenProject,
   onDeleteProject,
+  onOpenAutopilot,
 }: ImportViewProps) {
   const videoInputRef = useRef<HTMLInputElement | null>(null);
   const srtInputRef = useRef<HTMLInputElement | null>(null);
@@ -338,7 +332,7 @@ export function ImportView({
                 onChange={(e) => setRecapStyle(e.target.value as RecapStyle)}
                 className="rounded-md border border-white/[0.1] bg-[#0D0E11] px-3 py-2 text-sm text-[#F2F3F5] focus:border-[#E8922D] focus:outline-none"
               >
-                {STYLE_OPTIONS.map((opt) => (
+                {RECAP_STYLE_OPTIONS.map((opt) => (
                   <option key={opt.value} value={opt.value}>
                     {opt.label}
                   </option>
@@ -356,7 +350,7 @@ export function ImportView({
                 onChange={(e) => setTargetLength(e.target.value as TargetLengthOption)}
                 className="rounded-md border border-white/[0.1] bg-[#0D0E11] px-3 py-2 text-sm text-[#F2F3F5] focus:border-[#E8922D] focus:outline-none"
               >
-                {LENGTH_OPTIONS.map((opt) => (
+                {TARGET_LENGTH_OPTIONS.map((opt) => (
                   <option key={opt.value} value={opt.value}>
                     {opt.label}
                   </option>
@@ -399,7 +393,27 @@ export function ImportView({
             />
           </div>
 
-          <div className="mt-auto flex items-center justify-end gap-3 border-t border-white/[0.08] pt-4">
+          <div className="mt-auto flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.08] pt-4">
+            {onOpenAutopilot ? (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() =>
+                  onOpenAutopilot({
+                    file: selectedFile,
+                    movieTitle: movieTitle.trim() || undefined,
+                    recapStyle,
+                    targetLength,
+                    transcriptText,
+                  })
+                }
+                className="rounded-md border border-white/[0.14] px-4 py-2.5 text-xs font-medium text-[#E5E7EB] transition-colors hover:bg-white/[0.06] disabled:opacity-40"
+              >
+                {selectedFile ? 'Send to Autopilot (Hands-Off)' : 'Open Autopilot Mode'}
+              </button>
+            ) : (
+              <span />
+            )}
             <button
               type="submit"
               disabled={!selectedFile || busy}

@@ -43,6 +43,13 @@ const CATEGORIES: BeatCategory[] = [
   'Turning Point',
   'Climax',
   'Resolution',
+  'Action Set-Piece',
+  'Plot Twist',
+  'Final Showdown',
+  'Ragebait',
+  'Dumb Decision',
+  'Red Flag',
+  'Instant Karma',
   'Scene',
 ];
 

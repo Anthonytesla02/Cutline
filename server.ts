@@ -6,6 +6,7 @@ import path from 'node:path';
 import multer from 'multer';
 import { createServer as createViteServer } from 'vite';
 import {
+  DATA_ROOT,
   DEMO_DEFAULT_CLIPS,
   DEMO_MOVIE_TITLE,
   DEMO_TRANSCRIPT_SRT,
@@ -21,10 +22,25 @@ import {
   resolveSafePath,
 } from './server/media.ts';
 import { analyzeMovieWithGemini } from './server/gemini.ts';
-import { computeEtaSeconds } from './src/utils/timeline.ts';
-import type { ExportSettings, RenderJobStatus, SceneClip } from './src/types.ts';
+import { computeEtaSeconds, generateSrtFromClips } from './src/utils/timeline.ts';
+import {
+  TARGET_LENGTH_OPTIONS,
+  buildFallbackPackaging,
+  selectAutopilotClipsLocally,
+} from './src/utils/autopilot.ts';
+import type {
+  AutopilotAnalysisMode,
+  ExportSettings,
+  RecapStyle,
+  RenderJobStatus,
+  SceneClip,
+  TargetLengthOption,
+  YouTubePackaging,
+} from './src/types.ts';
 
 ensureDataDirs();
+const JOBS_DIR = path.join(DATA_ROOT, 'jobs');
+fs.mkdirSync(JOBS_DIR, { recursive: true });
 
 const app = express();
 app.use(express.json({ limit: '10mb' }));
@@ -143,6 +159,74 @@ function updateJobProgress(jobId: string, progress: number, stage: string): void
   cur.progress = Math.min(100, Math.max(0, Math.round(progress)));
   cur.stage = stage;
   cur.etaSec = computeEtaSeconds(cur.progress, elapsedSec);
+}
+
+function appendJobLog(jobId: string, message: string): void {
+  const cur = renderJobs.get(jobId);
+  if (!cur) return;
+  if (!cur.stageLog) cur.stageLog = [];
+  cur.stageLog.push({ at: new Date().toISOString(), message });
+  if (cur.stageLog.length > 40) {
+    cur.stageLog = cur.stageLog.slice(-40);
+  }
+}
+
+function persistJobSnapshot(job: RenderJobStatus): void {
+  try {
+    if (!isValidId(job.id)) return;
+    const filePath = resolveSafePath(JOBS_DIR, `${job.id}.json`);
+    fs.writeFileSync(filePath, JSON.stringify(job), 'utf8');
+  } catch {
+    // non-fatal
+  }
+}
+
+function loadPersistedJobSnapshot(jobId: string): RenderJobStatus | null {
+  try {
+    if (!isValidId(jobId)) return null;
+    const filePath = resolveSafePath(JOBS_DIR, `${jobId}.json`);
+    if (!fs.existsSync(filePath)) return null;
+    const raw = fs.readFileSync(filePath, 'utf8');
+    return JSON.parse(raw) as RenderJobStatus;
+  } catch {
+    return null;
+  }
+}
+
+const VALID_RECAP_STYLES = new Set<RecapStyle>([
+  'ronaix_suspense',
+  'orakutv_fast',
+  'chronological',
+  'ending_explained',
+]);
+const VALID_TARGET_LENGTHS = new Set<TargetLengthOption>(
+  TARGET_LENGTH_OPTIONS.map((opt) => opt.value)
+);
+const VALID_ANALYSIS_MODES = new Set<AutopilotAnalysisMode>([
+  'auto',
+  'local_free',
+  'gemini_strict',
+]);
+
+function normalizeExportSettings(
+  raw: Partial<ExportSettings> | undefined,
+  voiceoverPath?: string
+): ExportSettings {
+  return {
+    resolution:
+      raw?.resolution === '1920x1080' || raw?.resolution === '720x1280'
+        ? raw.resolution
+        : '1280x720',
+    fps: raw?.fps === 30 ? 30 : 24,
+    transition: raw?.transition === 'hard_cut' ? 'hard_cut' : 'fade_black',
+    originalAudioVolume: Math.min(1, Math.max(0, Number(raw?.originalAudioVolume ?? 0.2))),
+    voiceoverVolume: Math.min(1.5, Math.max(0, Number(raw?.voiceoverVolume ?? 1.0))),
+    subtleZoom: Boolean(raw?.subtleZoom),
+    mirrorHorizontal: Boolean(raw?.mirrorHorizontal),
+    cinemaGrade: Boolean(raw?.cinemaGrade),
+    burnSubtitles: Boolean(raw?.burnSubtitles),
+    includeVoiceover: Boolean(raw?.includeVoiceover && voiceoverPath),
+  };
 }
 
 function findFileByPrefix(dir: string, prefix: string): string | null {
@@ -367,6 +451,249 @@ function startSceneDetectionJob(
   return jobId;
 }
 
+interface AutopilotJobParams {
+  projectId: string;
+  sourcePath: string;
+  sourceFilename: string;
+  movieTitle: string;
+  recapStyle: RecapStyle;
+  targetLength: TargetLengthOption;
+  analysisMode: AutopilotAnalysisMode;
+  sceneThreshold: number;
+  transcriptText: string;
+  exportSettings?: Partial<ExportSettings>;
+}
+
+function startAutopilotPipelineJob(params: AutopilotJobParams): string {
+  const jobId = `auto_${crypto.randomBytes(6).toString('hex')}`;
+  const job: RenderJobStatus = {
+    id: jobId,
+    projectId: params.projectId,
+    kind: 'autopilot',
+    autopilotPhase: 'detecting',
+    status: 'processing',
+    progress: 2,
+    stage: 'Starting autonomous pipeline...',
+    startedAtMs: Date.now(),
+    etaSec: null,
+    stageLog: [{ at: new Date().toISOString(), message: 'Autopilot pipeline initialized' }],
+  };
+  renderJobs.set(jobId, job);
+  persistJobSnapshot(job);
+
+  (async () => {
+    try {
+      const projectDir = resolveSafePath(PROJECTS_DIR, params.projectId);
+      const thumbsDir = resolveSafePath(projectDir, 'thumbs');
+      const voiceoverPath = findFileByPrefix(projectDir, 'voiceover.') ?? undefined;
+      const settings = normalizeExportSettings(params.exportSettings, voiceoverPath);
+      const clampedThreshold = Math.min(0.55, Math.max(0.12, Number(params.sceneThreshold) || 0.28));
+
+      // ── Stage 1: Probe & Detect Scenes (2% -> 38%) ──
+      updateJobProgress(jobId, 4, 'Inspecting video stream...');
+      const probe = await probeMedia(params.sourcePath);
+      if (probe.durationSec <= 0) {
+        throw new Error('Uploaded file does not contain a readable video stream.');
+      }
+
+      const stamp = Date.now().toString(36);
+      appendJobLog(
+        jobId,
+        `Detected ${probe.width}×${probe.height} video (${Math.round(probe.durationSec)}s). Scanning scenes...`
+      );
+      const scenes = await detectScenesAndThumbnails(
+        params.sourcePath,
+        thumbsDir,
+        probe.durationSec,
+        clampedThreshold,
+        24,
+        (pct, stage) => {
+          const mapped = Math.min(38, Math.max(5, Math.round(5 + (pct / 100) * 33)));
+          updateJobProgress(jobId, mapped, `Detecting scenes: ${stage}`);
+        }
+      );
+
+      let clips: SceneClip[] = scenes.map((s, idx) => ({
+        id: `scene-${idx + 1}-${stamp}`,
+        title: `Scene ${idx + 1}`,
+        category: idx === 0 ? 'Hook' : idx === scenes.length - 1 ? 'Resolution' : 'Scene',
+        startSec: s.startSec,
+        endSec: s.endSec,
+        summary: '',
+        voiceoverLine: '',
+        keep: true,
+        thumbnailUrl: `/api/media/${params.projectId}/thumbs/${s.thumbnailFile}?v=${stamp}`,
+      }));
+
+      appendJobLog(jobId, `Found ${clips.length} scenes using local FFmpeg scan`);
+
+      // ── Stage 2: Analyze, Order & Cut (38% -> 50%) ──
+      const curForAnalysis = renderJobs.get(jobId);
+      if (curForAnalysis) curForAnalysis.autopilotPhase = 'analyzing';
+
+      let packaging: YouTubePackaging;
+      let usedAi = false;
+      let analysisNote = '';
+
+      if (params.analysisMode === 'local_free') {
+        updateJobProgress(jobId, 42, 'Selecting best story beats locally (free mode)...');
+        clips = selectAutopilotClipsLocally(
+          clips,
+          probe.durationSec,
+          params.targetLength,
+          params.transcriptText,
+          params.recapStyle
+        );
+        packaging = buildFallbackPackaging(params.movieTitle, clips, params.recapStyle);
+        analysisNote = 'Used free local smart-cut selection across the story arc.';
+        appendJobLog(jobId, `Selected ${clips.filter((c) => c.keep).length} key beats locally (zero API cost)`);
+      } else {
+        const key = process.env.GEMINI_API_KEY;
+        const hasKey = Boolean(key && key !== 'MY_GEMINI_API_KEY');
+        if (!hasKey && params.analysisMode === 'gemini_strict') {
+          throw new Error(
+            'GEMINI_API_KEY is not configured. Add it in Secrets or switch Analysis Mode to Auto / Local Free.'
+          );
+        }
+
+        if (hasKey) {
+          updateJobProgress(jobId, 42, 'Analyzing story beats and pacing with AI...');
+          try {
+            const aiResult = await analyzeMovieWithGemini({
+              movieTitle: params.movieTitle,
+              sourceDurationSec: probe.durationSec,
+              recapStyle: params.recapStyle,
+              targetLength: params.targetLength,
+              transcriptText: params.transcriptText,
+              existingClips: clips,
+              thumbsDir,
+            });
+            clips = aiResult.clips;
+            packaging = aiResult.packaging;
+            usedAi = true;
+            analysisNote = 'Analyzed, ordered, and scripted with Gemini AI.';
+            appendJobLog(
+              jobId,
+              `AI selected ${clips.filter((c) => c.keep).length} story beats and generated YouTube titles`
+            );
+          } catch (aiErr) {
+            if (params.analysisMode === 'gemini_strict') {
+              throw aiErr;
+            }
+            const reason = aiErr instanceof Error ? aiErr.message.slice(0, 120) : 'AI unavailable';
+            appendJobLog(jobId, `AI unavailable (${reason}) — switching to local smart-cut automatically`);
+            clips = selectAutopilotClipsLocally(
+              clips,
+              probe.durationSec,
+              params.targetLength,
+              params.transcriptText,
+              params.recapStyle
+            );
+            packaging = buildFallbackPackaging(params.movieTitle, clips, params.recapStyle);
+            analysisNote = 'Switched automatically to free local smart-cut after AI was unavailable.';
+          }
+        } else {
+          updateJobProgress(jobId, 42, 'No API key set — running free local smart-cut...');
+          clips = selectAutopilotClipsLocally(
+            clips,
+            probe.durationSec,
+            params.targetLength,
+            params.transcriptText,
+            params.recapStyle
+          );
+          packaging = buildFallbackPackaging(params.movieTitle, clips, params.recapStyle);
+          analysisNote = 'Completed with free local smart-cut (no Gemini API key configured).';
+          appendJobLog(
+            jobId,
+            `No API key found — selected ${clips.filter((c) => c.keep).length} story beats locally`
+          );
+        }
+      }
+
+      const keptCount = clips.filter((c) => c.keep && c.endSec > c.startSec + 0.1).length;
+      if (keptCount === 0) {
+        throw new Error('Autonomous cut selected zero valid clips.');
+      }
+
+      updateJobProgress(jobId, 50, `Preparing FFmpeg render for ${keptCount} clips...`);
+
+      // ── Stage 3: Stitch & Render MP4 (50% -> 99%) ──
+      const curForRender = renderJobs.get(jobId);
+      if (curForRender) curForRender.autopilotPhase = 'rendering';
+      persistJobSnapshot(job);
+
+      const renderJobId = `job_${crypto.randomBytes(6).toString('hex')}`;
+      const jobDir = resolveSafePath(RENDERS_DIR, renderJobId);
+      const srtContent = generateSrtFromClips(clips, probe.durationSec);
+
+      const renderResult = await renderStitchedVideo({
+        sourcePath: params.sourcePath,
+        hasSourceAudio: probe.hasAudio,
+        clips,
+        settings,
+        voiceoverPath,
+        srtContent,
+        jobDir,
+        onProgress: (pct, stage) => {
+          const mapped = Math.min(99, Math.max(51, Math.round(50 + (pct / 100) * 49)));
+          updateJobProgress(jobId, mapped, stage);
+        },
+      });
+
+      const output = {
+        jobId: renderJobId,
+        outputUrl: `/api/renders/${renderJobId}/output.mp4`,
+        srtUrl: `/api/renders/${renderJobId}/captions.srt`,
+        fileSizeBytes: renderResult.fileSizeBytes,
+        durationSec: renderResult.durationSec,
+        renderedAt: new Date().toISOString(),
+      };
+
+      const cur = renderJobs.get(jobId);
+      if (cur) {
+        cur.status = 'done';
+        cur.autopilotPhase = 'done';
+        cur.progress = 100;
+        cur.etaSec = 0;
+        cur.stage = 'Autopilot complete — ready to download';
+        cur.output = output;
+        cur.autopilotOutput = {
+          projectId: params.projectId,
+          movieTitle: params.movieTitle,
+          sourceFilename: params.sourceFilename,
+          sourceUrl: `/api/media/${params.projectId}/source`,
+          sourceDurationSec: probe.durationSec,
+          sourceWidth: probe.width,
+          sourceHeight: probe.height,
+          hasSourceAudio: probe.hasAudio,
+          clips,
+          packaging,
+          output,
+          usedAi,
+          analysisNote,
+        };
+        appendJobLog(
+          jobId,
+          `Rendered MP4 (${Math.round(renderResult.durationSec)}s, ${(renderResult.fileSizeBytes / (1024 * 1024)).toFixed(1)} MB)`
+        );
+        persistJobSnapshot(cur);
+      }
+    } catch (error) {
+      const cur = renderJobs.get(jobId);
+      if (cur) {
+        cur.status = 'error';
+        cur.autopilotPhase = 'error';
+        cur.stage = 'Autopilot failed';
+        cur.error = error instanceof Error ? error.message : 'Autonomous pipeline failed.';
+        appendJobLog(jobId, `Error: ${cur.error}`);
+        persistJobSnapshot(cur);
+      }
+    }
+  })();
+
+  return jobId;
+}
+
 // Health check
 app.get('/api/health', (_req, res) => {
   const key = process.env.GEMINI_API_KEY;
@@ -532,6 +859,158 @@ app.post('/api/media/upload/:uploadId/complete', async (req, res) => {
     const msg = err instanceof Error ? err.message : 'Failed to assemble uploaded video.';
     res.status(500).json({ error: msg });
   }
+});
+
+// Assemble chunked upload and immediately launch full autonomous Detect -> Analyze -> Cut -> Render job
+app.post('/api/media/upload/:uploadId/complete-autopilot', async (req, res) => {
+  const { uploadId } = req.params;
+  const session = pendingUploads.get(uploadId);
+  if (!session) {
+    res.status(404).json({ error: 'Upload session expired or not found.' });
+    return;
+  }
+
+  if (session.receivedChunks.size !== session.totalChunks) {
+    res.status(400).json({
+      error: `Upload incomplete (${session.receivedChunks.size} of ${session.totalChunks} chunks received).`,
+    });
+    return;
+  }
+
+  try {
+    const projectDir = resolveSafePath(PROJECTS_DIR, session.projectId);
+    const chunksDir = resolveSafePath(projectDir, 'chunks');
+    const destPath = resolveSafePath(projectDir, `source${session.ext}`);
+
+    await new Promise<void>((resolve, reject) => {
+      const outStream = fs.createWriteStream(destPath);
+      outStream.on('error', reject);
+
+      let i = 0;
+      const appendNext = () => {
+        if (i >= session.totalChunks) {
+          outStream.end(() => resolve());
+          return;
+        }
+        const chunkPath = resolveSafePath(chunksDir, `chunk_${String(i).padStart(6, '0')}.bin`);
+        const readStream = fs.createReadStream(chunkPath);
+        readStream.on('error', (err) => {
+          outStream.destroy();
+          reject(err);
+        });
+        readStream.on('end', () => {
+          fs.rmSync(chunkPath, { force: true });
+          i += 1;
+          appendNext();
+        });
+        readStream.pipe(outStream, { end: false });
+      };
+      appendNext();
+    });
+
+    fs.rmSync(chunksDir, { recursive: true, force: true });
+    pendingUploads.delete(uploadId);
+
+    const body = req.body as {
+      movieTitle?: string;
+      recapStyle?: string;
+      targetLength?: string;
+      analysisMode?: string;
+      sceneThreshold?: number;
+      transcriptText?: string;
+      exportSettings?: Partial<ExportSettings>;
+    };
+
+    const recapStyle: RecapStyle = VALID_RECAP_STYLES.has(body.recapStyle as RecapStyle)
+      ? (body.recapStyle as RecapStyle)
+      : 'ronaix_suspense';
+    const targetLength: TargetLengthOption = VALID_TARGET_LENGTHS.has(body.targetLength as TargetLengthOption)
+      ? (body.targetLength as TargetLengthOption)
+      : 'min_3';
+    const analysisMode: AutopilotAnalysisMode = VALID_ANALYSIS_MODES.has(body.analysisMode as AutopilotAnalysisMode)
+      ? (body.analysisMode as AutopilotAnalysisMode)
+      : 'auto';
+
+    const fallbackTitle = session.filename.replace(/\.[^.]+$/, '').replace(/[._-]+/g, ' ').trim();
+    const movieTitle = String(body.movieTitle || fallbackTitle || 'Untitled Movie').slice(0, 120);
+
+    const jobId = startAutopilotPipelineJob({
+      projectId: session.projectId,
+      sourcePath: destPath,
+      sourceFilename: session.filename,
+      movieTitle,
+      recapStyle,
+      targetLength,
+      analysisMode,
+      sceneThreshold: Number(body.sceneThreshold ?? 0.28),
+      transcriptText: String(body.transcriptText || '').slice(0, 120000),
+      exportSettings: body.exportSettings,
+    });
+
+    res.status(202).json({
+      projectId: session.projectId,
+      jobId,
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Failed to start autonomous pipeline.';
+    res.status(500).json({ error: msg });
+  }
+});
+
+// Launch full autonomous Detect -> Analyze -> Cut -> Render pipeline on an existing project
+app.post('/api/projects/:projectId/autopilot', (req, res) => {
+  const { projectId } = req.params;
+  if (!isValidId(projectId)) {
+    res.status(400).json({ error: 'Invalid project ID.' });
+    return;
+  }
+
+  const projectDir = resolveSafePath(PROJECTS_DIR, projectId);
+  const sourcePath = findFileByPrefix(projectDir, 'source.');
+  if (!sourcePath) {
+    res.status(404).json({ error: 'Source video not found on server. Please re-upload or choose the sample film.' });
+    return;
+  }
+
+  const body = req.body as {
+    movieTitle?: string;
+    recapStyle?: string;
+    targetLength?: string;
+    analysisMode?: string;
+    sceneThreshold?: number;
+    transcriptText?: string;
+    exportSettings?: Partial<ExportSettings>;
+  };
+
+  const recapStyle: RecapStyle = VALID_RECAP_STYLES.has(body.recapStyle as RecapStyle)
+    ? (body.recapStyle as RecapStyle)
+    : 'ronaix_suspense';
+  const targetLength: TargetLengthOption = VALID_TARGET_LENGTHS.has(body.targetLength as TargetLengthOption)
+    ? (body.targetLength as TargetLengthOption)
+    : 'min_3';
+  const analysisMode: AutopilotAnalysisMode = VALID_ANALYSIS_MODES.has(body.analysisMode as AutopilotAnalysisMode)
+    ? (body.analysisMode as AutopilotAnalysisMode)
+    : 'auto';
+
+  const movieTitle = String(body.movieTitle || path.basename(sourcePath)).slice(0, 120);
+
+  const jobId = startAutopilotPipelineJob({
+    projectId,
+    sourcePath,
+    sourceFilename: path.basename(sourcePath),
+    movieTitle,
+    recapStyle,
+    targetLength,
+    analysisMode,
+    sceneThreshold: Number(body.sceneThreshold ?? 0.28),
+    transcriptText: String(body.transcriptText || '').slice(0, 120000),
+    exportSettings: body.exportSettings,
+  });
+
+  res.status(202).json({
+    projectId,
+    jobId,
+  });
 });
 
 // Legacy single-request upload route (for small files / backwards compatibility)
@@ -910,14 +1389,14 @@ app.post('/api/projects/:projectId/render', async (req, res) => {
   })();
 });
 
-// Poll async job status (render or scene detection)
+// Poll async job status (render, scene detection, or autopilot — falls back to persisted snapshot)
 app.get('/api/jobs/:jobId', (req, res) => {
   const { jobId } = req.params;
   if (!isValidId(jobId)) {
     res.status(400).json({ error: 'Invalid job ID.' });
     return;
   }
-  const job = renderJobs.get(jobId);
+  const job = renderJobs.get(jobId) ?? loadPersistedJobSnapshot(jobId);
   if (!job) {
     res.status(404).json({ error: 'Job not found.' });
     return;

@@ -1,4 +1,5 @@
 import type {
+  AutopilotConfig,
   ExportSettings,
   RecapStyle,
   RenderJobStatus,
@@ -480,4 +481,168 @@ export async function downloadMediaInChunks(
   document.body.removeChild(link);
   setTimeout(() => URL.revokeObjectURL(blobUrl), 15000);
 }
+
+export async function uploadAndStartAutopilot(params: {
+  file: File;
+  movieTitle: string;
+  transcriptText: string;
+  voiceoverFile?: File | null;
+  config: AutopilotConfig;
+  onUploadProgress: (state: UploadProgressState) => void;
+}): Promise<{ projectId: string; jobId: string }> {
+  const startedAt = Date.now();
+  const totalBytes = params.file.size;
+
+  params.onUploadProgress({
+    phase: 'init',
+    filename: params.file.name,
+    uploadedBytes: 0,
+    totalBytes,
+    currentChunk: 0,
+    totalChunks: computeChunkCount(totalBytes, DEFAULT_CHUNK_SIZE),
+    progress: 1,
+    stage: 'Preparing chunked upload for Autopilot...',
+    speedBytesPerSec: 0,
+    elapsedSec: 0,
+    etaSec: null,
+  });
+
+  const initRes = await fetch('/api/media/upload/init', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      filename: params.file.name,
+      totalBytes,
+      mimeType: params.file.type,
+    }),
+  });
+  const init = await readJsonOrThrow<{
+    uploadId: string;
+    projectId: string;
+    chunkSize: number;
+    totalChunks: number;
+  }>(initRes);
+
+  const chunkSize = init.chunkSize || DEFAULT_CHUNK_SIZE;
+  const totalChunks = init.totalChunks || computeChunkCount(totalBytes, chunkSize);
+
+  let uploadedBytes = 0;
+  for (let i = 0; i < totalChunks; i += 1) {
+    const start = i * chunkSize;
+    const end = Math.min(totalBytes, start + chunkSize);
+    const slice = params.file.slice(start, end);
+
+    await putChunkWithRetry(init.uploadId, i, slice);
+    uploadedBytes = end;
+
+    const elapsedSec = Math.max(0.1, (Date.now() - startedAt) / 1000);
+    const speedBytesPerSec = uploadedBytes / elapsedSec;
+    const progress = Math.round(2 + (uploadedBytes / Math.max(1, totalBytes)) * 90);
+    const remainingUploadSec =
+      speedBytesPerSec > 0 ? (totalBytes - uploadedBytes) / speedBytesPerSec : 0;
+
+    params.onUploadProgress({
+      phase: 'uploading',
+      filename: params.file.name,
+      uploadedBytes,
+      totalBytes,
+      currentChunk: i + 1,
+      totalChunks,
+      progress,
+      stage: `Uploading part ${i + 1} of ${totalChunks}...`,
+      speedBytesPerSec,
+      elapsedSec,
+      etaSec: remainingUploadSec > 0 ? Math.round(remainingUploadSec) : null,
+    });
+  }
+
+  // If the user attached a pre-recorded voice-over track, upload it before starting render
+  let hasVoiceover = false;
+  if (params.voiceoverFile) {
+    params.onUploadProgress({
+      phase: 'assembling',
+      filename: params.file.name,
+      uploadedBytes: totalBytes,
+      totalBytes,
+      currentChunk: totalChunks,
+      totalChunks,
+      progress: 94,
+      stage: 'Uploading voice-over track...',
+      speedBytesPerSec: 0,
+      elapsedSec: (Date.now() - startedAt) / 1000,
+      etaSec: null,
+    });
+    await uploadVoiceoverAudio(init.projectId, params.voiceoverFile, params.voiceoverFile.name);
+    hasVoiceover = true;
+  }
+
+  params.onUploadProgress({
+    phase: 'assembling',
+    filename: params.file.name,
+    uploadedBytes: totalBytes,
+    totalBytes,
+    currentChunk: totalChunks,
+    totalChunks,
+    progress: 97,
+    stage: 'Assembling video and launching Autopilot...',
+    speedBytesPerSec: 0,
+    elapsedSec: (Date.now() - startedAt) / 1000,
+    etaSec: null,
+  });
+
+  const completeRes = await fetch(
+    `/api/media/upload/${encodeURIComponent(init.uploadId)}/complete-autopilot`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        movieTitle: params.movieTitle,
+        recapStyle: params.config.recapStyle,
+        targetLength: params.config.targetLength,
+        analysisMode: params.config.analysisMode,
+        sceneThreshold: params.config.sceneThreshold,
+        transcriptText: params.transcriptText,
+        exportSettings: {
+          ...params.config.exportSettings,
+          includeVoiceover: hasVoiceover || params.config.exportSettings.includeVoiceover,
+        },
+      }),
+    }
+  );
+  return readJsonOrThrow<{ projectId: string; jobId: string }>(completeRes);
+}
+
+export async function startProjectAutopilot(params: {
+  projectId: string;
+  movieTitle: string;
+  transcriptText: string;
+  voiceoverFile?: File | null;
+  hasExistingVoiceover?: boolean;
+  config: AutopilotConfig;
+}): Promise<{ projectId: string; jobId: string }> {
+  let hasVoiceover = Boolean(params.hasExistingVoiceover);
+  if (params.voiceoverFile) {
+    await uploadVoiceoverAudio(params.projectId, params.voiceoverFile, params.voiceoverFile.name);
+    hasVoiceover = true;
+  }
+
+  const res = await fetch(`/api/projects/${encodeURIComponent(params.projectId)}/autopilot`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      movieTitle: params.movieTitle,
+      recapStyle: params.config.recapStyle,
+      targetLength: params.config.targetLength,
+      analysisMode: params.config.analysisMode,
+      sceneThreshold: params.config.sceneThreshold,
+      transcriptText: params.transcriptText,
+      exportSettings: {
+        ...params.config.exportSettings,
+        includeVoiceover: hasVoiceover && params.config.exportSettings.includeVoiceover,
+      },
+    }),
+  });
+  return readJsonOrThrow<{ projectId: string; jobId: string }>(res);
+}
+
 

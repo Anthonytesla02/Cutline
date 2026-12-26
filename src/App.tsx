@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
+  AutopilotConfig,
+  AutopilotPreset,
   ProjectMeta,
   RecapStyle,
   RenderJobStatus,
@@ -11,35 +13,63 @@ import {
   analyzeWithGemini,
   deleteVoiceoverAudio,
   detectScenesLocal,
+  downloadMediaInChunks,
   fetchHealth,
   fetchRenderJob,
   loadDemoMovie,
+  startProjectAutopilot,
   startRenderJob,
+  uploadAndStartAutopilot,
   uploadVideoChunked,
   uploadVoiceoverAudio,
+  type DownloadProgressState,
 } from './utils/api.ts';
 import {
   DEFAULT_EXPORT_SETTINGS,
+  getAllAutopilotPresets,
+  loadActiveAutopilotJob,
   loadActiveProjectId,
+  loadCustomAutopilotPresets,
   loadSavedProjects,
+  saveActiveAutopilotJob,
   saveActiveProjectId,
+  saveCustomAutopilotPresets,
   saveProjects,
 } from './utils/storage.ts';
-import { generateSrtFromClips } from './utils/timeline.ts';
+import { generateScriptText, generateSrtFromClips } from './utils/timeline.ts';
 import { TopBar } from './components/TopBar.tsx';
 import { ImportView } from './components/ImportView.tsx';
+import { AutopilotView, type AutopilotLaunchPayload } from './components/AutopilotView.tsx';
 import { StoryBeatsView } from './components/StoryBeatsView.tsx';
 import { VoiceOverView } from './components/VoiceOverView.tsx';
 import { ExportView } from './components/ExportView.tsx';
+
+function triggerTextDownload(filename: string, content: string): void {
+  const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.style.display = 'none';
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
 
 export default function App() {
   const [savedProjects, setSavedProjects] = useState<ProjectMeta[]>(() => loadSavedProjects());
   const [activeProjectId, setActiveProjectId] = useState<string | null>(() => loadActiveProjectId());
   const [activeStep, setActiveStep] = useState<StudioStep>(() => {
+    const activeAuto = loadActiveAutopilotJob();
+    if (activeAuto) return 'autopilot';
     const existing = loadSavedProjects();
     const id = loadActiveProjectId();
     return existing.some((p) => p.id === id) ? 'beats' : 'import';
   });
+
+  const [customPresets, setCustomPresets] = useState<AutopilotPreset[]>(() => loadCustomAutopilotPresets());
+  const allPresets = useMemo(() => getAllAutopilotPresets(customPresets), [customPresets]);
 
   const [aiConfigured, setAiConfigured] = useState<boolean | null>(null);
   const [isUploading, setIsUploading] = useState(false);
@@ -56,15 +86,38 @@ export default function App() {
   const [actionNotice, setActionNotice] = useState<string | null>(null);
   const [renderJob, setRenderJob] = useState<RenderJobStatus | null>(null);
 
+  // Autopilot state
+  const [autopilotDraft, setAutopilotDraft] = useState<{
+    file?: File | null;
+    movieTitle?: string;
+    recapStyle?: RecapStyle;
+    targetLength?: TargetLengthOption;
+    transcriptText?: string;
+  } | null>(null);
+  const [isAutopilotUploading, setIsAutopilotUploading] = useState(false);
+  const [autopilotUploadProgress, setAutopilotUploadProgress] = useState<UploadProgressState | null>(null);
+  const [autopilotJob, setAutopilotJob] = useState<RenderJobStatus | null>(null);
+  const [autopilotConfigRef, setAutopilotConfigRef] = useState<AutopilotConfig | null>(() => {
+    return loadActiveAutopilotJob()?.config ?? null;
+  });
+  const [autopilotDownloadState, setAutopilotDownloadState] = useState<DownloadProgressState | null>(null);
+  const [autoDownloadStatus, setAutoDownloadStatus] = useState<
+    'idle' | 'downloading' | 'completed' | 'error'
+  >('idle');
+  const [autopilotError, setAutopilotError] = useState<string | null>(null);
+
   const pollTimerRef = useRef<number | null>(null);
+  const autopilotPollRef = useRef<number | null>(null);
   const aiTimerRef = useRef<number | null>(null);
+  const autoDownloadedJobIdRef = useRef<string | null>(null);
+  const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
 
   const activeProject = useMemo(
     () => savedProjects.find((p) => p.id === activeProjectId) ?? null,
     [savedProjects, activeProjectId]
   );
 
-  // Persist projects and active id
+  // Persist projects, active id, and custom presets
   useEffect(() => {
     saveProjects(savedProjects);
   }, [savedProjects]);
@@ -74,17 +127,44 @@ export default function App() {
   }, [activeProjectId]);
 
   useEffect(() => {
+    saveCustomAutopilotPresets(customPresets);
+  }, [customPresets]);
+
+  useEffect(() => {
     fetchHealth()
       .then((h) => setAiConfigured(h.aiConfigured))
       .catch(() => setAiConfigured(null));
   }, []);
 
-  // Clean up polling timers on unmount
+  // Clean up polling timers and wake lock on unmount
   useEffect(() => {
     return () => {
       if (pollTimerRef.current !== null) window.clearInterval(pollTimerRef.current);
+      if (autopilotPollRef.current !== null) window.clearInterval(autopilotPollRef.current);
       if (aiTimerRef.current !== null) window.clearInterval(aiTimerRef.current);
+      wakeLockRef.current?.release().catch(() => {});
     };
+  }, []);
+
+  const releaseWakeLock = useCallback(() => {
+    if (wakeLockRef.current) {
+      wakeLockRef.current.release().catch(() => {});
+      wakeLockRef.current = null;
+    }
+  }, []);
+
+  const requestWakeLock = useCallback(async (enabled: boolean) => {
+    if (!enabled) return;
+    try {
+      const nav = navigator as Navigator & {
+        wakeLock?: { request: (type: 'screen') => Promise<{ release: () => Promise<void> }> };
+      };
+      if (nav.wakeLock && !wakeLockRef.current) {
+        wakeLockRef.current = await nav.wakeLock.request('screen');
+      }
+    } catch {
+      // Unsupported or blocked by battery saver — ignore gracefully
+    }
   }, []);
 
   const upsertProject = useCallback((project: ProjectMeta) => {
@@ -111,6 +191,275 @@ export default function App() {
     },
     [activeProjectId]
   );
+
+  const runAutopilotDownload = useCallback(
+    async (job: RenderJobStatus, cfg: AutopilotConfig | null, isAutoTrigger: boolean) => {
+      const out = job.autopilotOutput;
+      if (!out) return;
+      const slug =
+        out.movieTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'cutline-recap';
+
+      setAutopilotError(null);
+      setAutoDownloadStatus('downloading');
+      setAutopilotDownloadState({
+        progress: 0,
+        loadedBytes: 0,
+        totalBytes: out.output.fileSizeBytes,
+        speedBytesPerSec: 0,
+        etaSec: null,
+      });
+
+      try {
+        await downloadMediaInChunks(
+          out.output.outputUrl,
+          `${slug}.mp4`,
+          out.output.fileSizeBytes,
+          (state) => setAutopilotDownloadState(state)
+        );
+        if (isAutoTrigger && cfg?.autoDownloadSrt) {
+          triggerTextDownload(
+            `${slug}.srt`,
+            generateSrtFromClips(out.clips, out.sourceDurationSec)
+          );
+        }
+        if (isAutoTrigger && cfg?.autoDownloadScript) {
+          triggerTextDownload(
+            `${slug}-script.txt`,
+            generateScriptText(out.movieTitle, out.clips, out.sourceDurationSec)
+          );
+        }
+        setAutoDownloadStatus('completed');
+      } catch (err) {
+        setAutoDownloadStatus('error');
+        setAutopilotError(
+          err instanceof Error
+            ? `Render finished, but automatic download failed: ${err.message}`
+            : 'Render finished, but download could not start automatically. Click Download MP4 below.'
+        );
+      } finally {
+        setAutopilotDownloadState(null);
+      }
+    },
+    []
+  );
+
+  const pollAutopilotJob = useCallback(
+    (jobId: string, config: AutopilotConfig, isDemo: boolean, transcriptText: string) => {
+      if (autopilotPollRef.current !== null) {
+        window.clearInterval(autopilotPollRef.current);
+        autopilotPollRef.current = null;
+      }
+
+      const tick = async () => {
+        try {
+          const status = await fetchRenderJob(jobId);
+          setAutopilotJob(status);
+
+          if (status.status === 'done' && status.autopilotOutput) {
+            if (autopilotPollRef.current !== null) {
+              window.clearInterval(autopilotPollRef.current);
+              autopilotPollRef.current = null;
+            }
+            releaseWakeLock();
+
+            const out = status.autopilotOutput;
+            const builtProject: ProjectMeta = {
+              id: out.projectId,
+              movieTitle: out.movieTitle,
+              sourceFilename: out.sourceFilename,
+              sourceUrl: out.sourceUrl,
+              sourceDurationSec: out.sourceDurationSec,
+              sourceWidth: out.sourceWidth,
+              sourceHeight: out.sourceHeight,
+              hasSourceAudio: out.hasSourceAudio,
+              isDemo,
+              recapStyle: config.recapStyle,
+              targetLength: config.targetLength,
+              transcriptText,
+              clips: out.clips,
+              packaging: out.packaging,
+              exportSettings: { ...config.exportSettings },
+              lastRender: out.output,
+              updatedAt: new Date().toISOString(),
+            };
+            upsertProject(builtProject);
+
+            if (config.autoDownloadMp4 && autoDownloadedJobIdRef.current !== jobId) {
+              autoDownloadedJobIdRef.current = jobId;
+              runAutopilotDownload(status, config, true);
+            }
+          } else if (status.status === 'error') {
+            if (autopilotPollRef.current !== null) {
+              window.clearInterval(autopilotPollRef.current);
+              autopilotPollRef.current = null;
+            }
+            releaseWakeLock();
+          }
+        } catch (err) {
+          if (autopilotPollRef.current !== null) {
+            window.clearInterval(autopilotPollRef.current);
+            autopilotPollRef.current = null;
+          }
+          releaseWakeLock();
+          saveActiveAutopilotJob(null);
+          setAutopilotError(
+            err instanceof Error ? err.message : 'Lost connection to Autopilot job.'
+          );
+        }
+      };
+
+      tick();
+      autopilotPollRef.current = window.setInterval(tick, 900);
+    },
+    [releaseWakeLock, runAutopilotDownload, upsertProject]
+  );
+
+  // Resume an overnight/persisted Autopilot job automatically on page load
+  useEffect(() => {
+    const saved = loadActiveAutopilotJob();
+    if (!saved) return;
+    setAutopilotConfigRef(saved.config);
+    // Avoid re-triggering auto-download on already finished jobs that were refreshed
+    fetchRenderJob(saved.jobId)
+      .then((status) => {
+        setAutopilotJob(status);
+        if (status.status === 'processing' || status.status === 'queued') {
+          if (saved.config.keepScreenAwake) {
+            requestWakeLock(true);
+          }
+          pollAutopilotJob(saved.jobId, saved.config, false, '');
+        } else if (status.status === 'done') {
+          autoDownloadedJobIdRef.current = saved.jobId;
+        }
+      })
+      .catch(() => {
+        saveActiveAutopilotJob(null);
+      });
+  }, [pollAutopilotJob, requestWakeLock]);
+
+  const handleStartAutopilot = async (payload: AutopilotLaunchPayload) => {
+    setAutopilotError(null);
+    setAutoDownloadStatus('idle');
+    setAutopilotDownloadState(null);
+    setAutopilotJob(null);
+    setAutopilotConfigRef(payload.config);
+    autoDownloadedJobIdRef.current = null;
+
+    if (payload.config.keepScreenAwake) {
+      requestWakeLock(true);
+    }
+
+    try {
+      let projectId = '';
+      let jobId = '';
+      let isDemo = false;
+      let transcriptText = payload.transcriptText;
+
+      if (payload.sourceMode === 'upload') {
+        if (!payload.file) throw new Error('Select a video file first.');
+        setIsAutopilotUploading(true);
+        setAutopilotUploadProgress(null);
+        const started = await uploadAndStartAutopilot({
+          file: payload.file,
+          movieTitle: payload.movieTitle,
+          transcriptText: payload.transcriptText,
+          voiceoverFile: payload.voiceoverFile,
+          config: payload.config,
+          onUploadProgress: (st) => setAutopilotUploadProgress(st),
+        });
+        projectId = started.projectId;
+        jobId = started.jobId;
+        setIsAutopilotUploading(false);
+        setAutopilotUploadProgress(null);
+      } else if (payload.sourceMode === 'demo') {
+        setIsAutopilotUploading(true);
+        setAutopilotUploadProgress({
+          phase: 'init',
+          filename: 'the_last_signal_sample.mp4',
+          uploadedBytes: 0,
+          totalBytes: 1,
+          currentChunk: 0,
+          totalChunks: 1,
+          progress: 35,
+          stage: 'Preparing built-in sample film...',
+          speedBytesPerSec: 0,
+          elapsedSec: 0,
+          etaSec: null,
+        });
+        const demo = await loadDemoMovie();
+        isDemo = true;
+        transcriptText = payload.transcriptText.trim() || demo.transcriptText;
+        const started = await startProjectAutopilot({
+          projectId: demo.projectId,
+          movieTitle: payload.movieTitle || demo.movieTitle,
+          transcriptText,
+          voiceoverFile: payload.voiceoverFile,
+          config: payload.config,
+        });
+        projectId = started.projectId;
+        jobId = started.jobId;
+        setIsAutopilotUploading(false);
+        setAutopilotUploadProgress(null);
+      } else {
+        if (!payload.existingProjectId) throw new Error('Select a project first.');
+        const existing = savedProjects.find((p) => p.id === payload.existingProjectId);
+        isDemo = Boolean(existing?.isDemo);
+        const started = await startProjectAutopilot({
+          projectId: payload.existingProjectId,
+          movieTitle: payload.movieTitle,
+          transcriptText: payload.transcriptText,
+          voiceoverFile: payload.voiceoverFile,
+          hasExistingVoiceover: Boolean(existing?.voiceoverUrl),
+          config: payload.config,
+        });
+        projectId = started.projectId;
+        jobId = started.jobId;
+      }
+
+      saveActiveAutopilotJob({
+        jobId,
+        projectId,
+        movieTitle: payload.movieTitle,
+        config: payload.config,
+        startedAtMs: Date.now(),
+      });
+
+      setAutopilotJob({
+        id: jobId,
+        projectId,
+        kind: 'autopilot',
+        autopilotPhase: 'detecting',
+        status: 'processing',
+        progress: 2,
+        stage: 'Starting autonomous pipeline...',
+        startedAtMs: Date.now(),
+        etaSec: null,
+        stageLog: [],
+      });
+
+      pollAutopilotJob(jobId, payload.config, isDemo, transcriptText);
+    } catch (err) {
+      setIsAutopilotUploading(false);
+      setAutopilotUploadProgress(null);
+      releaseWakeLock();
+      setAutopilotError(err instanceof Error ? err.message : 'Could not start Autopilot.');
+    }
+  };
+
+  const handleSavePreset = (name: string, config: AutopilotConfig) => {
+    const preset: AutopilotPreset = {
+      id: `custom_${Date.now().toString(36)}`,
+      name,
+      description: `${config.exportSettings.resolution} · ${config.exportSettings.fps}fps · ${config.targetLength.replace('_', ' ')}`,
+      config,
+      builtIn: false,
+    };
+    setCustomPresets((prev) => [preset, ...prev]);
+  };
+
+  const handleDeletePreset = (presetId: string) => {
+    setCustomPresets((prev) => prev.filter((p) => p.id !== presetId));
+  };
 
   const handleUploadVideo = async (
     file: File,
@@ -454,6 +803,47 @@ export default function App() {
             setActiveStep('beats');
           }}
           onDeleteProject={handleDeleteProject}
+          onOpenAutopilot={(draft) => {
+            setAutopilotDraft(draft);
+            setActiveStep('autopilot');
+          }}
+        />
+      )}
+
+      {activeStep === 'autopilot' && (
+        <AutopilotView
+          savedProjects={savedProjects}
+          presets={allPresets}
+          aiConfigured={aiConfigured}
+          initialDraft={autopilotDraft}
+          isUploading={isAutopilotUploading}
+          uploadProgress={autopilotUploadProgress}
+          autopilotJob={autopilotJob}
+          downloadState={autopilotDownloadState}
+          autoDownloadStatus={autoDownloadStatus}
+          autopilotError={autopilotError}
+          onStartAutopilot={handleStartAutopilot}
+          onSavePreset={handleSavePreset}
+          onDeletePreset={handleDeletePreset}
+          onTriggerManualDownload={() => {
+            if (autopilotJob) runAutopilotDownload(autopilotJob, autopilotConfigRef, false);
+          }}
+          onOpenResultInEditor={() => {
+            if (autopilotJob?.autopilotOutput) {
+              setActiveProjectId(autopilotJob.autopilotOutput.projectId);
+              setRenderJob(null);
+              setActiveStep('beats');
+            }
+          }}
+          onResetAutopilot={() => {
+            saveActiveAutopilotJob(null);
+            setAutopilotJob(null);
+            setAutopilotError(null);
+            setAutoDownloadStatus('idle');
+            setAutopilotDownloadState(null);
+            releaseWakeLock();
+          }}
+          onClearInitialDraft={() => setAutopilotDraft(null)}
         />
       )}
 

@@ -11,8 +11,9 @@ interface TopBarProps {
 
 const NAV_ITEMS: Array<{ id: StudioStep; label: string; mobileLabel: string }> = [
   { id: 'import', label: 'Import', mobileLabel: 'Import' },
+  { id: 'autopilot', label: 'Autopilot', mobileLabel: 'Auto' },
   { id: 'beats', label: 'Story Beats', mobileLabel: 'Beats' },
-  { id: 'voiceover', label: 'Voice-Over', mobileLabel: 'Voice-Over' },
+  { id: 'voiceover', label: 'Voice-Over', mobileLabel: 'VO' },
   { id: 'export', label: 'Export', mobileLabel: 'Export' },
 ];
 
@@ -47,7 +48,7 @@ export function TopBar({
         <nav aria-label="Studio stages" className="hidden items-center gap-6 md:flex">
           {NAV_ITEMS.map((item) => {
             const isActive = activeStep === item.id;
-            const isDisabled = !hasProject && item.id !== 'import';
+            const isDisabled = !hasProject && item.id !== 'import' && item.id !== 'autopilot';
             return (
               <button
                 key={item.id}
@@ -94,7 +95,7 @@ export function TopBar({
       >
         {NAV_ITEMS.map((item) => {
           const isActive = activeStep === item.id;
-          const isDisabled = !hasProject && item.id !== 'import';
+          const isDisabled = !hasProject && item.id !== 'import' && item.id !== 'autopilot';
           return (
             <button
               key={item.id}

@@ -2,6 +2,7 @@ import { GoogleGenAI } from '@google/genai';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { BeatCategory, RecapStyle, SceneClip, TargetLengthOption, YouTubePackaging } from '../src/types.ts';
+import { getTargetDurationSeconds } from '../src/utils/autopilot.ts';
 
 function getGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -18,21 +19,13 @@ function getGeminiClient(): GoogleGenAI {
 
 const STYLE_INSTRUCTIONS: Record<RecapStyle, string> = {
   ronaix_suspense:
-    'Ronaix-style suspenseful movie recap: open with an intriguing hook line, keep crisp present-tense narration, build mystery and emotional tension, and explain twists cleanly without filler.',
+    'Ronaix-style full-movie play-by-play recap: walk chronologically through the entire movie from opening scene to ending (never skip whole acts and never prepend a climax spoiler teaser). Spotlight major action set-pieces, cool entrances, villain reveals, plot twists, mentor/ally moments, and the final showdown with crisp 30fps hard-cut pacing and energetic, playful, clean comedic narration.',
   orakutv_fast:
-    'OrakuTV-style fast-paced summary: punchy energetic sentences, jump quickly from conflict to payoff, keep scenes tight (no slow transitions), engaging storytelling ideal for viewer retention.',
+    'OrakuTV-style ragebait commentary cut (NOT a calm full-plot recap): intentionally skip slow exposition, quiet bonding scenes, travel filler, and mundane plot summary. Instead, hunt and stack infuriating, maddening, "why would you do that?!" moments in chronological order — ignored red flags, zero-common-sense decisions, absurdly dismissive authority figures (customer support, police, skeptics), selfish betrayals/greed, and satisfying instant karma payoffs. Use tight cuts suited for hard-cut pacing and leave room to hear iconic absurd dialogue briefly.',
   chronological:
     'Clear chronological plot breakdown: walk through every major beat in order, clearly explain character motivations and cause-and-effect.',
   ending_explained:
     'Ending Explained style: summarize key setup clues, highlight foreshadowing, then spend extra weight explaining the climax and final twist.',
-};
-
-const TARGET_SECONDS_MAP: Record<TargetLengthOption, (src: number) => number> = {
-  short_60: (src) => Math.min(src, 58),
-  min_3: (src) => Math.min(src, 180),
-  min_5: (src) => Math.min(src, 300),
-  min_8: (src) => Math.min(src, 480),
-  pct_30: (src) => Math.max(15, Math.round(src * 0.3)),
 };
 
 const ALLOWED_CATEGORIES: BeatCategory[] = [
@@ -43,6 +36,13 @@ const ALLOWED_CATEGORIES: BeatCategory[] = [
   'Turning Point',
   'Climax',
   'Resolution',
+  'Ragebait',
+  'Dumb Decision',
+  'Red Flag',
+  'Instant Karma',
+  'Action Set-Piece',
+  'Plot Twist',
+  'Final Showdown',
   'Scene',
 ];
 
@@ -66,11 +66,25 @@ function normalizeCategory(raw: string): BeatCategory {
   return match ?? 'Scene';
 }
 
+function sampleTranscriptForPrompt(raw: string, maxChars = 36000): string {
+  const cleaned = raw.trim();
+  if (cleaned.length <= maxChars) return cleaned;
+  // Sample 3 evenly spaced sections (beginning, middle, climax/ending) so late-act moments aren't dropped
+  const sliceSize = Math.floor(maxChars / 3);
+  const start = cleaned.slice(0, sliceSize);
+  const midStart = Math.max(sliceSize, Math.floor((cleaned.length - sliceSize) / 2));
+  const mid = cleaned.slice(midStart, midStart + sliceSize);
+  const end = cleaned.slice(cleaned.length - sliceSize);
+  return `${start}\n\n[...middle section sampled...]\n\n${mid}\n\n[...late-act/climax section sampled...]\n\n${end}`;
+}
+
 export async function analyzeMovieWithGemini(
   input: AnalyzeMovieInput
 ): Promise<AnalyzeMovieResult> {
   const ai = getGeminiClient();
-  const targetSec = TARGET_SECONDS_MAP[input.targetLength](input.sourceDurationSec);
+  const targetSec = getTargetDurationSeconds(input.targetLength, input.sourceDurationSec);
+  const isOrakuRagebait = input.recapStyle === 'orakutv_fast';
+  const isRonaix = input.recapStyle === 'ronaix_suspense';
 
   // Build scene inventory text + attach up to 12 scene JPEG thumbnails (token-efficient for free tier)
   const sampleStep = Math.max(1, Math.ceil(input.existingClips.length / 12));
@@ -86,6 +100,29 @@ export async function analyzeMovieWithGemini(
     )
     .join('\n');
 
+  const styleSpecificRules = isOrakuRagebait
+    ? [
+        `- RAGEBAIT FOCUS (OrakuTV style): Do NOT try to recap the entire movie evenly. Set keep: false on calm exposition, quiet dialogue bonding, walking/travel filler, and setup that lacks conflict or bad judgment.`,
+        `- Prioritize scenes showing: (1) ignored red flags, (2) bafflingly dumb character decisions, (3) dismissive or useless authority figures (support agents, police, skeptics), (4) selfish betrayals or greed, and (5) satisfying instant karma or payoff.`,
+        `- Label kept scenes primarily with: Red Flag, Dumb Decision, Ragebait, Instant Karma, Hook, or Climax.`,
+        `- Keep clip cuts tight and punchy for hard-cut transitions, briefly preserving iconic absurd dialogue moments.`,
+        `- Write sharp, exasperated, monetizable commentary (clean language — zero slurs or profanity). Add "[Reaction pause]" at the end of peak infuriating lines so the creator can insert a beat or meme reaction in post.`,
+        `- Suggest 3 bold, clickable OrakuTV-style YouTube titles (e.g., calling out the worst decisions or "Nobody Has Common Sense in ...").`,
+      ]
+    : isRonaix
+      ? [
+          `- FULL-MOVIE PLAY-BY-PLAY (Ronaix style): Cover the ENTIRE movie chronologically from the opening scene to the ending. Do NOT skip whole acts, do NOT focus only on ragebait moments, and do NOT prepend a spoiler teaser from the climax at the start.`,
+          `- Within every act, prioritize standout beats: opening hook, setup/inciting incident, major action/fight set-pieces, cool entrances, villain reveals, plot twists, mentor/ally moments, and the final showdown & ending.`,
+          `- Label standout kept beats with Action Set-Piece, Plot Twist, and Final Showdown alongside standard arc categories (Hook, Setup, Inciting Incident, Rising Tension, Turning Point, Climax, Resolution).`,
+          `- Pace cuts cleanly for 30fps hard-cut storytelling (~2.5 words/sec narration).`,
+          `- Write energetic, playful, comedic play-by-play commentary in clean, monetizable language (zero slurs, zero profanity, zero NSFW or racial humor). Add "[Comedy pause]" on peak dramatic or absurd moments so the creator can drop in jokes or reaction beats in post.`,
+          `- Suggest 3 catchy Ronaix-style YouTube titles (e.g., "What Is <Title> Even About? | Full Recap" or "<Title> Explained From Start to Finish").`,
+        ]
+      : [
+          `- Select and order the most important story beats (you may reorder an intriguing hook first, then tell the story chronologically).`,
+          `- Write natural, spoken voice-over lines paced at ~2.5 words per second so each line comfortably fits its clip duration when the creator records their own voice.`,
+        ];
+
   const promptText = [
     `You are a senior editor for a faceless YouTube movie recap channel.`,
     `Analyze the provided movie "${input.movieTitle}" (${input.sourceDurationSec.toFixed(1)}s total).`,
@@ -96,14 +133,13 @@ export async function analyzeMovieWithGemini(
     sceneManifest || '(No pre-detected scenes yet; propose segments spanning 0 to total duration.)',
     ``,
     input.transcriptText.trim()
-      ? `Transcript / Subtitles:\n${input.transcriptText.trim().slice(0, 14000)}`
+      ? `Transcript / Subtitles:\n${sampleTranscriptForPrompt(input.transcriptText)}`
       : `No transcript provided — rely closely on the attached keyframes and scene timing.`,
     ``,
     `Instructions:`,
-    `- Select and order the most important story beats (you may reorder an intriguing hook first, then tell the story chronologically).`,
+    ...styleSpecificRules,
     `- Keep total duration of kept clips close to ${targetSec.toFixed(0)} seconds (skip filler/slow scenes by setting keep: false).`,
     `- Every clip startSec/endSec MUST stay within [0, ${input.sourceDurationSec.toFixed(1)}] and endSec > startSec + 0.8.`,
-    `- Write natural, spoken voice-over lines paced at ~2.5 words per second so each line comfortably fits its clip duration when the creator records their own voice.`,
     `- Return valid JSON matching the schema strictly.`,
   ].join('\n');
 
@@ -155,7 +191,7 @@ export async function analyzeMovieWithGemini(
                 category: {
                   type: 'string',
                   description:
-                    'One of: Hook, Setup, Inciting Incident, Rising Tension, Turning Point, Climax, Resolution, Scene',
+                    'One of: Hook, Setup, Inciting Incident, Rising Tension, Turning Point, Climax, Resolution, Ragebait, Dumb Decision, Red Flag, Instant Karma, Action Set-Piece, Plot Twist, Final Showdown, Scene',
                 },
                 startSec: { type: 'number' },
                 endSec: { type: 'number' },

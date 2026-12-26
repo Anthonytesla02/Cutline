@@ -1,4 +1,4 @@
-export type StudioStep = 'import' | 'beats' | 'voiceover' | 'export';
+export type StudioStep = 'import' | 'autopilot' | 'beats' | 'voiceover' | 'export';
 
 export type BeatCategory =
   | 'Hook'
@@ -8,6 +8,13 @@ export type BeatCategory =
   | 'Turning Point'
   | 'Climax'
   | 'Resolution'
+  | 'Action Set-Piece'
+  | 'Plot Twist'
+  | 'Final Showdown'
+  | 'Ragebait'
+  | 'Dumb Decision'
+  | 'Red Flag'
+  | 'Instant Karma'
   | 'Scene';
 
 export type RecapStyle =
@@ -16,7 +23,49 @@ export type RecapStyle =
   | 'chronological'
   | 'ending_explained';
 
-export type TargetLengthOption = 'short_60' | 'min_3' | 'min_5' | 'min_8' | 'pct_30';
+export type TargetLengthOption =
+  | 'short_30'
+  | 'short_60'
+  | 'min_2'
+  | 'min_3'
+  | 'min_5'
+  | 'min_8'
+  | 'min_10'
+  | 'min_12'
+  | 'min_15'
+  | 'min_20'
+  | 'min_25'
+  | 'min_30'
+  | 'pct_15'
+  | 'pct_30'
+  | 'pct_50';
+
+export type AutopilotAnalysisMode = 'auto' | 'local_free' | 'gemini_strict';
+
+export interface AutopilotConfig {
+  recapStyle: RecapStyle;
+  targetLength: TargetLengthOption;
+  analysisMode: AutopilotAnalysisMode;
+  sceneThreshold: number; // 0.12 .. 0.55
+  exportSettings: ExportSettings;
+  autoDownloadMp4: boolean;
+  autoDownloadSrt: boolean;
+  autoDownloadScript: boolean;
+  keepScreenAwake: boolean;
+}
+
+export interface AutopilotPreset {
+  id: string;
+  name: string;
+  description: string;
+  config: AutopilotConfig;
+  builtIn?: boolean;
+}
+
+export interface AutopilotStageEntry {
+  at: string;
+  message: string;
+}
 
 export interface SceneClip {
   id: string;
@@ -65,6 +114,22 @@ export interface RenderOutput {
   renderedAt: string;
 }
 
+export interface AutopilotOutput {
+  projectId: string;
+  movieTitle: string;
+  sourceFilename: string;
+  sourceUrl: string;
+  sourceDurationSec: number;
+  sourceWidth: number;
+  sourceHeight: number;
+  hasSourceAudio: boolean;
+  clips: SceneClip[];
+  packaging: YouTubePackaging;
+  output: RenderOutput;
+  usedAi: boolean;
+  analysisNote: string;
+}
+
 export interface ProjectMeta {
   id: string;
   movieTitle: string;
@@ -91,7 +156,8 @@ export interface ProjectMeta {
 export interface RenderJobStatus {
   id: string;
   projectId: string;
-  kind?: 'render' | 'detect';
+  kind?: 'render' | 'detect' | 'autopilot';
+  autopilotPhase?: 'detecting' | 'analyzing' | 'rendering' | 'done' | 'error';
   status: 'queued' | 'processing' | 'done' | 'error';
   progress: number;
   stage: string;
@@ -99,6 +165,8 @@ export interface RenderJobStatus {
   etaSec?: number | null;
   error?: string;
   output?: RenderOutput;
+  stageLog?: AutopilotStageEntry[];
+  autopilotOutput?: AutopilotOutput;
   detectOutput?: {
     clips: SceneClip[];
     sourceDurationSec: number;
